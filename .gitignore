@@ -1,0 +1,26 @@
+# Raw competition data, generated submissions, and heavy caches
+Data/
+cache/
+checkpoints/
+submissions/*.csv
+*.npy
+*.npz
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.ckpt
+*.zip
+*.tar.gz
+
+# Python and notebook artifacts
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+venv/
+.env
+
+# OS files
+.DS_Store
+Thumbs.db
