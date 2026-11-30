@@ -83,7 +83,12 @@ class CharMetaEncDec(nn.Module):
             batch_first=True,
             norm_first=True,
         )
-        self.encoder = nn.TransformerEncoder(enc_layer, num_layers=enc_layers, norm=nn.LayerNorm(d_model))
+        self.encoder = nn.TransformerEncoder(
+            enc_layer,
+            num_layers=enc_layers,
+            norm=nn.LayerNorm(d_model),
+            enable_nested_tensor=False,
+        )
 
         dec_layer = nn.TransformerDecoderLayer(
             d_model=d_model,
@@ -317,7 +322,8 @@ def predict_dataframe(
         for r in rows:
             sup = permute_supports_deterministic(support_lookup[str(r.task_id)], str(r.task_id), p_idx)
             src_list.append(VOCAB.encode_episode_src(sup, str(r.input), mode=mode, max_len=max_src_len))
-        for start in range(0, len(src_list), batch_size):
+        batch_starts = range(0, len(src_list), batch_size)
+        for start in tqdm(batch_starts, desc=f"Decode p={p_idx+1}/{tta_perms}", leave=False):
             batch_out = beam_decode_batch(
                 model=model,
                 src_batch=src_list[start : start + batch_size],
@@ -372,6 +378,8 @@ def main() -> None:
     parser.add_argument("--beam-size", type=int, default=8)
     parser.add_argument("--tta-perms", type=int, default=4)
     parser.add_argument("--eval-every", type=int, default=1)
+    parser.add_argument("--eval-max-queries", type=int, default=1500, help="Fast mid-epoch val cap (0 = full).")
+    parser.add_argument("--resume", action="store_true", help="Resume from checkpoints/<exp_id>/last.pt if present.")
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--seed", type=int, default=SEED)
     args = parser.parse_args()
@@ -435,8 +443,10 @@ def main() -> None:
         dropout=args.dropout,
         max_len=args.max_src_len + 64,
     ).to(device)
+    n_gpus = torch.cuda.device_count() if device.type == "cuda" else 0
+    train_model: nn.Module = nn.DataParallel(model) if n_gpus > 1 else model
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"[{args.exp_id}] CharMetaEncDec ({args.mode}) params={n_params:,} device={device} amp={amp_dtype}")
+    print(f"[{args.exp_id}] CharMetaEncDec ({args.mode}) params={n_params:,} device={device} gpus={n_gpus} amp={amp_dtype}")
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.98), weight_decay=args.weight_decay)
     total_opt_steps = max(1, (len(loader) // args.grad_accum) * args.epochs)
@@ -455,12 +465,45 @@ def main() -> None:
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     best_acc2 = -1.0
     best_ckpt = ckpt_dir / "best.pt"
+    last_ckpt = ckpt_dir / "last.pt"
     val_truth_df = pd.concat([val_t_dev, val_tr_df], ignore_index=True)
 
+    # Stratified mid-epoch validation subset keeps each epoch check fast on T4 GPUs.
+    if args.eval_max_queries > 0 and args.eval_max_queries < len(val_truth_df):
+        n_t_mid = int(round(args.eval_max_queries * 0.85))
+        n_tr_mid = max(1, args.eval_max_queries - n_t_mid)
+        mid_val_df = pd.concat(
+            [val_t_dev.iloc[: min(n_t_mid, len(val_t_dev))], val_tr_df.iloc[: min(n_tr_mid, len(val_tr_df))]],
+            ignore_index=True,
+        )
+    else:
+        mid_val_df = val_truth_df
+
+    start_epoch = 1
     opt_step = 0
-    for epoch in range(1, args.epochs + 1):
+    if args.resume and last_ckpt.exists():
+        state = torch.load(last_ckpt, map_location=device, weights_only=False)
+        model.load_state_dict(state["model_state_dict"])
+        optimizer.load_state_dict(state["optimizer_state_dict"])
+        scheduler.load_state_dict(state["scheduler_state_dict"])
+        best_acc2 = float(state.get("best_lb_proxy_acc2", -1.0))
+        start_epoch = int(state["epoch"]) + 1
+        print(f"[{args.exp_id}] Resumed from {last_ckpt} at epoch {start_epoch} (best_acc2={best_acc2:.4f})")
+
+    model_cfg = {
+        "mode": args.mode,
+        "d_model": args.d_model,
+        "n_heads": args.n_heads,
+        "enc_layers": args.enc_layers,
+        "dec_layers": args.dec_layers,
+        "d_ff": args.d_ff,
+        "dropout": args.dropout,
+        "max_src_len": args.max_src_len,
+    }
+
+    for epoch in range(start_epoch, args.epochs + 1):
         ds.set_epoch(epoch)
-        model.train()
+        train_model.train()
         optimizer.zero_grad(set_to_none=True)
         running_loss = 0.0
         n_batches = 0
@@ -472,7 +515,7 @@ def main() -> None:
             tgt_out = tgt_out.to(device, non_blocking=True)
 
             with torch.amp.autocast("cuda", enabled=device.type == "cuda", dtype=amp_dtype):
-                logits = model(src, tgt_in)
+                logits = train_model(src, tgt_in)
                 loss = F.cross_entropy(
                     logits.reshape(-1, VOCAB.vocab_size),
                     tgt_out.reshape(-1),
@@ -497,7 +540,7 @@ def main() -> None:
         if epoch % args.eval_every == 0 or epoch == args.epochs:
             val_cands = predict_dataframe(
                 model=model,
-                query_df=val_truth_df,
+                query_df=mid_val_df,
                 support_lookup=val_support_lookup,
                 mode=args.mode,
                 device=device,
@@ -507,33 +550,36 @@ def main() -> None:
                 batch_size=max(16, args.batch_size),
                 max_src_len=args.max_src_len,
             )
-            metrics = evaluate_candidates(val_cands, val_truth_df)
+            metrics = evaluate_candidates(val_cands, mid_val_df)
             score = metrics.get("lb_proxy_acc2", metrics["acc2"])
             print(
                 f"Epoch {epoch:02d} | train_loss={running_loss/max(n_batches,1):.4f} | "
                 f"T_acc1={metrics.get('t_acc1',0):.4f} T_acc2={metrics.get('t_acc2',0):.4f} "
-                f"TR_acc2={metrics.get('tr_acc2',0):.4f} LB_proxy={score:.4f}"
+                f"TR_acc2={metrics.get('tr_acc2',0):.4f} LB_proxy={score:.4f}",
+                flush=True,
             )
             if score > best_acc2:
                 best_acc2 = score
                 torch.save(
                     {
                         "model_state_dict": model.state_dict(),
-                        "config": {
-                            "mode": args.mode,
-                            "d_model": args.d_model,
-                            "n_heads": args.n_heads,
-                            "enc_layers": args.enc_layers,
-                            "dec_layers": args.dec_layers,
-                            "d_ff": args.d_ff,
-                            "dropout": args.dropout,
-                            "max_src_len": args.max_src_len,
-                        },
+                        "config": model_cfg,
                         "epoch": epoch,
                         "best_lb_proxy_acc2": best_acc2,
                     },
                     best_ckpt,
                 )
+        torch.save(
+            {
+                "model_state_dict": model.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+                "scheduler_state_dict": scheduler.state_dict(),
+                "config": model_cfg,
+                "epoch": epoch,
+                "best_lb_proxy_acc2": best_acc2,
+            },
+            last_ckpt,
+        )
 
     # Load best checkpoint and run Support-Permutation TTA inference on OOF + all 4,700 test queries.
     ckpt = torch.load(best_ckpt, map_location=device, weights_only=False)
