@@ -12,7 +12,7 @@ import math
 import os
 import random
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -22,7 +22,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Dataset
-from tqdm import tqdm
 
 from src.config import (
     CHECKPOINTS_DIR,
@@ -371,7 +370,7 @@ def _clone_kv(kv: list[tuple[torch.Tensor, torch.Tensor]], expand_b: int = 1) ->
     return [(k.expand(expand_b, -1, -1, -1).contiguous(), v.expand(expand_b, -1, -1, -1).contiguous()) for k, v in kv]
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def decode_task_queries_cached(
     model: CausalRoPETransformer,
     supports: list[tuple[str, str]],
@@ -483,6 +482,9 @@ def predict_causal_dataframe(
     tta_perms: int = 1,
     top_k: int = 8,
     use_multi_gpu_threads: bool = True,
+    ddp_rank: int = 0,
+    ddp_world_size: int = 1,
+    log_tag: str = "decode",
 ) -> pd.DataFrame:
     task_groups: list[tuple[str, list[tuple[str, str, str]]]] = []
     for tid, g in query_df.groupby("task_id", sort=True):
@@ -497,14 +499,6 @@ def predict_causal_dataframe(
         ]
         task_groups.append((tid_s, q_items))
 
-    n_gpus = torch.cuda.device_count() if (device.type == "cuda" and use_multi_gpu_threads) else 0
-    gpu_models: list[tuple[torch.device, CausalRoPETransformer]] = []
-    if n_gpus > 1:
-        gpu_models.append((torch.device("cuda:0"), model))
-        for g in range(1, n_gpus):
-            dev_g = torch.device(f"cuda:{g}")
-            gpu_models.append((dev_g, copy.deepcopy(model).to(dev_g).eval()))
-
     shift = -math.log(tta_perms)
     per_row_raw: dict[str, list[tuple[str, float]]] = {}
     row_meta: dict[str, tuple[str, str, str]] = {}
@@ -517,11 +511,12 @@ def predict_causal_dataframe(
         dev_g: torch.device,
         mod_g: CausalRoPETransformer,
         sub_groups: list[tuple[str, list[tuple[str, str, str]]]],
-        show_pbar: bool,
+        log_progress: bool,
     ) -> list[tuple[str, list[tuple[str, float]]]]:
         out_list = []
-        it = tqdm(sub_groups, desc=f"KV-decode ({tta_perms}x)", leave=False) if show_pbar else sub_groups
-        for tid_s, q_items in it:
+        t0 = time.perf_counter()
+        n_sub = len(sub_groups)
+        for idx_s, (tid_s, q_items) in enumerate(sub_groups, start=1):
             q_ins = [q[1] for q in q_items]
             base_sup = support_lookup[tid_s]
             acc: list[list[tuple[str, float]]] = [[] for _ in q_items]
@@ -534,20 +529,44 @@ def predict_causal_dataframe(
                     acc[qi].extend([(c, lp + shift) for c, lp in b_cands])
             for (rid, _, _), raw_c in zip(q_items, acc):
                 out_list.append((rid, raw_c))
+            if log_progress and n_sub >= 200 and (idx_s == 50 or idx_s % 200 == 0 or idx_s == n_sub):
+                el_m = (time.perf_counter() - t0) / 60.0
+                eta_m = el_m * (n_sub - idx_s) / max(idx_s, 1)
+                print(
+                    f"  [{log_tag} {tta_perms}x] {idx_s}/{n_sub} tasks ({el_m:.1f}m elapsed, eta {eta_m:.1f}m)",
+                    flush=True,
+                )
         return out_list
 
-    if len(gpu_models) > 1:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(gpu_models)) as ex:
-            futs = [
-                ex.submit(_run_slice, gpu_models[g][0], gpu_models[g][1], task_groups[g :: len(gpu_models)], g == 0)
-                for g in range(len(gpu_models))
-            ]
-            for fut in futs:
-                for rid, raw_c in fut.result():
-                    per_row_raw[rid].extend(raw_c)
+    if ddp_world_size > 1:
+        # True multi-process sharding across DDP ranks avoids Python GIL contention completely.
+        local_groups = task_groups[ddp_rank::ddp_world_size]
+        local_out = _run_slice(device, model, local_groups, log_progress=(ddp_rank == 0))
+        gathered: list[object] = [None] * ddp_world_size
+        dist.all_gather_object(gathered, local_out)
+        if ddp_rank != 0:
+            return pd.DataFrame()
+        for shard in gathered:
+            for rid, raw_c in shard:
+                per_row_raw[rid].extend(raw_c)
     else:
-        for rid, raw_c in _run_slice(device, model, task_groups, True):
-            per_row_raw[rid].extend(raw_c)
+        n_gpus = torch.cuda.device_count() if (device.type == "cuda" and use_multi_gpu_threads) else 0
+        if n_gpus > 1:
+            gpu_models: list[tuple[torch.device, CausalRoPETransformer]] = [(torch.device("cuda:0"), model)]
+            for g in range(1, n_gpus):
+                dev_g = torch.device(f"cuda:{g}")
+                gpu_models.append((dev_g, copy.deepcopy(model).to(dev_g).eval()))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(gpu_models)) as ex:
+                futs = [
+                    ex.submit(_run_slice, gpu_models[g][0], gpu_models[g][1], task_groups[g :: len(gpu_models)], g == 0)
+                    for g in range(len(gpu_models))
+                ]
+                for fut in futs:
+                    for rid, raw_c in fut.result():
+                        per_row_raw[rid].extend(raw_c)
+        else:
+            for rid, raw_c in _run_slice(device, model, task_groups, True):
+                per_row_raw[rid].extend(raw_c)
 
     records = []
     for rid in query_df["row_id"].astype(str).tolist():
@@ -612,7 +631,7 @@ def main() -> None:
     local_rank = int(os.environ.get("LOCAL_RANK", "-1"))
     is_ddp = local_rank >= 0
     if is_ddp:
-        dist.init_process_group(backend="nccl")
+        dist.init_process_group(backend="nccl", timeout=timedelta(minutes=90))
         rank = dist.get_rank()
         world_size = dist.get_world_size()
         torch.cuda.set_device(local_rank)
@@ -812,7 +831,7 @@ def main() -> None:
             if is_ddp:
                 dist.barrier()
 
-            if is_main and (epoch == 1 or epoch % args.eval_every == 0 or epoch == args.epochs):
+            if epoch == 1 or epoch % args.eval_every == 0 or epoch == args.epochs:
                 q_cands = predict_causal_dataframe(
                     model,
                     mid_val_df,
@@ -822,29 +841,33 @@ def main() -> None:
                     beam_size=min(6, args.beam_size),
                     tta_perms=1,
                     use_multi_gpu_threads=(not is_ddp),
+                    ddp_rank=rank,
+                    ddp_world_size=world_size,
+                    log_tag=f"Ep{epoch:02d}",
                 )
-                m = evaluate_candidates(q_cands, mid_val_df)
-                score = m.get("lb_proxy_acc2", m["acc2"])
-                el_m = (time.time() - t_start) / 60.0
-                ep_m = (time.time() - ep_t0) / 60.0
-                print(
-                    f"Epoch {epoch:02d} ({ep_m:.1f}m, tot {el_m:.1f}m) | loss={run_loss/max(nb,1):.4f} | "
-                    f"T_acc1={m.get('t_acc1',0):.4f} T_acc2={m.get('t_acc2',0):.4f} "
-                    f"TR_acc2={m.get('tr_acc2',0):.4f} LB_proxy={score:.4f} | "
-                    f"len1={m.get('len1_acc2',0):.4f} len4p={m.get('len4p_acc2',0):.4f}",
-                    flush=True,
-                )
-                if score > best_acc2:
-                    best_acc2 = score
-                    torch.save(
-                        {
-                            "model_state_dict": model.state_dict(),
-                            "config": model_cfg,
-                            "epoch": epoch,
-                            "best_lb_proxy_acc2": best_acc2,
-                        },
-                        best_ckpt,
+                if is_main:
+                    m = evaluate_candidates(q_cands, mid_val_df)
+                    score = m.get("lb_proxy_acc2", m["acc2"])
+                    el_m = (time.time() - t_start) / 60.0
+                    ep_m = (time.time() - ep_t0) / 60.0
+                    print(
+                        f"Epoch {epoch:02d} ({ep_m:.1f}m, tot {el_m:.1f}m) | loss={run_loss/max(nb,1):.4f} | "
+                        f"T_acc1={m.get('t_acc1',0):.4f} T_acc2={m.get('t_acc2',0):.4f} "
+                        f"TR_acc2={m.get('tr_acc2',0):.4f} LB_proxy={score:.4f} | "
+                        f"len1={m.get('len1_acc2',0):.4f} len4p={m.get('len4p_acc2',0):.4f}",
+                        flush=True,
                     )
+                    if score > best_acc2:
+                        best_acc2 = score
+                        torch.save(
+                            {
+                                "model_state_dict": model.state_dict(),
+                                "config": model_cfg,
+                                "epoch": epoch,
+                                "best_lb_proxy_acc2": best_acc2,
+                            },
+                            best_ckpt,
+                        )
             if is_main:
                 torch.save(
                     {
@@ -862,10 +885,6 @@ def main() -> None:
 
     if is_ddp:
         dist.barrier()
-        dist.destroy_process_group()
-
-    if not is_main:
-        return
 
     ckpt = torch.load(best_ckpt, map_location=device, weights_only=False)
     model.load_state_dict(ckpt["model_state_dict"])
@@ -878,9 +897,11 @@ def main() -> None:
         amp_dtype=amp_dtype,
         beam_size=args.beam_size,
         tta_perms=args.tta_perms,
-        use_multi_gpu_threads=True,
+        use_multi_gpu_threads=(not is_ddp),
+        ddp_rank=rank,
+        ddp_world_size=world_size,
+        log_tag="OOF",
     )
-    final_metrics = evaluate_candidates(oof_cands, val_truth_df)
     test_cands = predict_causal_dataframe(
         model,
         te_query,
@@ -889,8 +910,20 @@ def main() -> None:
         amp_dtype=amp_dtype,
         beam_size=args.beam_size,
         tta_perms=args.tta_perms,
-        use_multi_gpu_threads=True,
+        use_multi_gpu_threads=(not is_ddp),
+        ddp_rank=rank,
+        ddp_world_size=world_size,
+        log_tag="TEST",
     )
+
+    if is_ddp:
+        dist.barrier()
+        dist.destroy_process_group()
+
+    if not is_main:
+        return
+
+    final_metrics = evaluate_candidates(oof_cands, val_truth_df)
     meta = {
         "exp_id": args.exp_id,
         "model_family": "turbo_decoder_rope_fp16",

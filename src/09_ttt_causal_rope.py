@@ -9,13 +9,15 @@ import copy
 import importlib
 import json
 import math
+import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 
 from src.config import DEFAULT_DATA_DIR, SEED, SPLITS_DIR, VOCAB, ensure_dirs, seed_everything
@@ -192,6 +194,9 @@ def run_ttt_dataframe(
     query_df: pd.DataFrame,
     support_lookup: dict[str, list[tuple[str, str]]],
     args: argparse.Namespace,
+    ddp_rank: int = 0,
+    ddp_world_size: int = 1,
+    log_tag: str = "TTT",
 ) -> tuple[pd.DataFrame, dict[str, float]]:
     task_groups: list[tuple[str, list[tuple[str, str, str]]]] = []
     for tid, g in query_df.groupby("task_id", sort=True):
@@ -206,21 +211,21 @@ def run_ttt_dataframe(
         ]
         task_groups.append((tid_s, q_items))
 
-    n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
-    devices = [torch.device(f"cuda:{g}") for g in range(n_gpus)] if n_gpus > 0 else [torch.device("cpu")]
-
-    def _worker(g_idx: int) -> tuple[list[dict[str, Any]], int, list[float], list[float]]:
-        dev = devices[g_idx]
+    def _run_on_device(
+        dev: torch.device,
+        sub_groups: list[tuple[str, list[tuple[str, str, str]]]],
+        log_progress: bool,
+    ) -> tuple[list[dict[str, Any]], int, list[float], list[float]]:
         amp_dtype = select_amp_dtype(dev)
         mod = copy.deepcopy(base_model_cpu).to(dev)
         base_state = {k: v.detach().clone() for k, v in mod.state_dict().items()}
-        sub_groups = task_groups[g_idx :: len(devices)]
 
         recs: list[dict[str, Any]] = []
         n_adapt = 0
         inits: list[float] = []
         finals: list[float] = []
         t_w0 = time.perf_counter()
+        n_sub = len(sub_groups)
         for local_i, (tid_s, q_items) in enumerate(sub_groups, start=1):
             r_list, did_ad, l0, l1 = adapt_and_decode_single_machine(
                 model=mod,
@@ -244,10 +249,11 @@ def run_ttt_dataframe(
                 n_adapt += 1
             inits.append(l0)
             finals.append(l1)
-            if g_idx == 0 and (local_i == 25 or local_i % 150 == 0 or local_i == len(sub_groups)):
+            if log_progress and (local_i == 25 or local_i % 150 == 0 or local_i == n_sub):
                 el_m = (time.perf_counter() - t_w0) / 60.0
+                eta_m = el_m * (n_sub - local_i) / max(local_i, 1)
                 print(
-                    f"  [TTT GPU0] {local_i}/{len(sub_groups)} tasks ({el_m:.1f}m) | "
+                    f"  [{log_tag} GPU0] {local_i}/{n_sub} tasks ({el_m:.1f}m, eta {eta_m:.1f}m) | "
                     f"adapted={n_adapt}/{local_i} | loo_loss={sum(inits)/local_i:.4f}->{sum(finals)/local_i:.4f}",
                     flush=True,
                 )
@@ -259,19 +265,39 @@ def run_ttt_dataframe(
     all_inits: list[float] = []
     all_finals: list[float] = []
 
-    if len(devices) > 1:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(devices)) as ex:
-            for recs, n_ad, l0s, l1s in ex.map(_worker, range(len(devices))):
-                all_recs.extend(recs)
-                tot_adapt += n_ad
-                all_inits.extend(l0s)
-                all_finals.extend(l1s)
+    if ddp_world_size > 1:
+        dev = torch.device(f"cuda:{ddp_rank}") if torch.cuda.is_available() else torch.device("cpu")
+        local_payload = _run_on_device(dev, task_groups[ddp_rank::ddp_world_size], log_progress=(ddp_rank == 0))
+        gathered: list[object] = [None] * ddp_world_size
+        dist.all_gather_object(gathered, local_payload)
+        if ddp_rank != 0:
+            return pd.DataFrame(), {}
+        for recs, n_ad, l0s, l1s in gathered:
+            all_recs.extend(recs)
+            tot_adapt += n_ad
+            all_inits.extend(l0s)
+            all_finals.extend(l1s)
     else:
-        recs, n_ad, l0s, l1s = _worker(0)
-        all_recs.extend(recs)
-        tot_adapt += n_ad
-        all_inits.extend(l0s)
-        all_finals.extend(l1s)
+        n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        devices = [torch.device(f"cuda:{g}") for g in range(n_gpus)] if n_gpus > 0 else [torch.device("cpu")]
+        if len(devices) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(devices)) as ex:
+                futs = [
+                    ex.submit(_run_on_device, devices[g], task_groups[g :: len(devices)], g == 0)
+                    for g in range(len(devices))
+                ]
+                for fut in futs:
+                    recs, n_ad, l0s, l1s = fut.result()
+                    all_recs.extend(recs)
+                    tot_adapt += n_ad
+                    all_inits.extend(l0s)
+                    all_finals.extend(l1s)
+        else:
+            recs, n_ad, l0s, l1s = _run_on_device(devices[0], task_groups, True)
+            all_recs.extend(recs)
+            tot_adapt += n_ad
+            all_inits.extend(l0s)
+            all_finals.extend(l1s)
 
     stats = {
         "n_tasks": int(len(task_groups)),
@@ -290,18 +316,34 @@ def main() -> None:
     parser.add_argument("--ttt-steps", type=int, default=6)
     parser.add_argument("--ttt-lr", type=float, default=1.5e-4)
     parser.add_argument("--l2-anchor", type=float, default=1e-2)
-    parser.add_argument("--min-loo-loss", type=float, default=0.06)
+    parser.add_argument("--min-loo-loss", type=float, default=0.08)
     parser.add_argument("--max-episodes", type=int, default=6)
-    parser.add_argument("--beam-size", type=int, default=8)
-    parser.add_argument("--tta-perms", type=int, default=4)
+    parser.add_argument("--beam-size", type=int, default=6)
+    parser.add_argument("--tta-perms", type=int, default=2)
     parser.add_argument("--max-len", type=int, default=1920)
     parser.add_argument("--val-only", action="store_true")
     parser.add_argument("--seed", type=int, default=SEED)
     args = parser.parse_args()
 
+    local_rank = int(os.environ.get("LOCAL_RANK", "-1"))
+    is_ddp = local_rank >= 0
+    if is_ddp:
+        dist.init_process_group(backend="nccl", timeout=timedelta(minutes=90))
+        rank = dist.get_rank()
+        world_size = dist.get_world_size()
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+    else:
+        rank = 0
+        world_size = 1
+    is_main = rank == 0
+
     t0 = time.perf_counter()
-    seed_everything(args.seed)
-    ensure_dirs()
+    seed_everything(args.seed + rank)
+    if is_main:
+        ensure_dirs()
+    if is_ddp:
+        dist.barrier()
 
     ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     cfg = ckpt["config"]
@@ -315,10 +357,11 @@ def main() -> None:
         max_len=max(int(cfg["max_len"]), 2048) + 256,
     )
     base_model_cpu.load_state_dict(ckpt["model_state_dict"])
-    print(
-        f"[{args.exp_id}] Loaded {args.ckpt} (ep={ckpt.get('epoch')}, best_acc2={ckpt.get('best_lb_proxy_acc2', -1):.4f})",
-        flush=True,
-    )
+    if is_main:
+        print(
+            f"[{args.exp_id}] Loaded {args.ckpt} (ep={ckpt.get('epoch')}, best_acc2={ckpt.get('best_lb_proxy_acc2', -1):.4f}, world={world_size})",
+            flush=True,
+        )
 
     train_tasks, te_support, te_query = load_task_tables(args.data_dir)
     test_supports = build_test_episode_lookup(train_tasks, te_support)
@@ -334,15 +377,30 @@ def main() -> None:
     for tid in val_tr_df["task_id"].unique():
         val_support_lookup[str(tid)] = [(inp, out) for _, inp, out in train_tasks[str(tid)][:10]]
 
-    oof_cands, val_stats = run_ttt_dataframe(base_model_cpu, val_truth_df, val_support_lookup, args)
-    metrics = evaluate_candidates(oof_cands, val_truth_df)
-    metrics.update({f"val_{k}": v for k, v in val_stats.items()})
-    print(f"[{args.exp_id}] OOF TTT metrics: {json.dumps(metrics, indent=2)}", flush=True)
+    oof_cands, val_stats = run_ttt_dataframe(
+        base_model_cpu, val_truth_df, val_support_lookup, args, ddp_rank=rank, ddp_world_size=world_size, log_tag="TTT-OOF"
+    )
+    metrics: dict[str, Any] = {}
+    if is_main:
+        metrics = evaluate_candidates(oof_cands, val_truth_df)
+        metrics.update({f"val_{k}": v for k, v in val_stats.items()})
+        print(f"[{args.exp_id}] OOF TTT metrics: {json.dumps(metrics, indent=2)}", flush=True)
 
     if args.val_only:
+        if is_ddp:
+            dist.barrier()
+            dist.destroy_process_group()
         return
 
-    test_cands, test_stats = run_ttt_dataframe(base_model_cpu, te_query, test_supports, args)
+    test_cands, test_stats = run_ttt_dataframe(
+        base_model_cpu, te_query, test_supports, args, ddp_rank=rank, ddp_world_size=world_size, log_tag="TTT-TEST"
+    )
+    if is_ddp:
+        dist.barrier()
+        dist.destroy_process_group()
+    if not is_main:
+        return
+
     elapsed_m = (time.perf_counter() - t0) / 60.0
     meta = {
         "exp_id": args.exp_id,
