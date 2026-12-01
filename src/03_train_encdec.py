@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import copy
 import hashlib
 import json
 import math
@@ -194,6 +196,84 @@ def collate_encdec(batch: list[tuple[list[int], list[int]]]) -> tuple[torch.Tens
     return src, tgt_in, tgt_out
 
 
+def _precompute_cross_kv(
+    model: CharMetaEncDec,
+    memory: torch.Tensor,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Project encoder memory into cross-attention K/V once per layer without expanding across beams."""
+    bsz, s_len, d_model = memory.shape
+    cross_kv: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for layer in model.decoder.layers:
+        ca = layer.multihead_attn
+        n_heads = ca.num_heads
+        head_dim = d_model // n_heads
+        w_k = ca.in_proj_weight[d_model : 2 * d_model]
+        w_v = ca.in_proj_weight[2 * d_model : 3 * d_model]
+        b_k = ca.in_proj_bias[d_model : 2 * d_model] if ca.in_proj_bias is not None else None
+        b_v = ca.in_proj_bias[2 * d_model : 3 * d_model] if ca.in_proj_bias is not None else None
+        k_enc = F.linear(memory, w_k, b_k).view(bsz, s_len, n_heads, head_dim).transpose(1, 2).contiguous()
+        v_enc = F.linear(memory, w_v, b_v).view(bsz, s_len, n_heads, head_dim).transpose(1, 2).contiguous()
+        cross_kv.append((k_enc, v_enc))
+    return cross_kv
+
+
+def _decode_step_cached(
+    model: CharMetaEncDec,
+    tok_ids: torch.Tensor,
+    step_pos: int,
+    cross_kv: list[tuple[torch.Tensor, torch.Tensor]],
+    mem_keep_mask: torch.Tensor,
+    self_kv: list[tuple[torch.Tensor, torch.Tensor] | None],
+) -> torch.Tensor:
+    """Run one incremental Pre-LN decoder step using cached self-attention and encoder K/V tensors."""
+    bsz, beam_size = tok_ids.shape
+    d_model = model.d_model
+    x = model.embed(tok_ids) * math.sqrt(d_model) + model.pos_enc.pe[:, step_pos : step_pos + 1, :]
+
+    for li, layer in enumerate(model.decoder.layers):
+        sa = layer.self_attn
+        n_heads = sa.num_heads
+        head_dim = d_model // n_heads
+        h1 = layer.norm1(x)
+        q_s, k_s, v_s = F.linear(h1, sa.in_proj_weight, sa.in_proj_bias).chunk(3, dim=-1)
+        q_s = q_s.view(bsz * beam_size, n_heads, 1, head_dim)
+        k_s = k_s.view(bsz, beam_size, n_heads, 1, head_dim)
+        v_s = v_s.view(bsz, beam_size, n_heads, 1, head_dim)
+
+        prev = self_kv[li]
+        if prev is None:
+            k_all, v_all = k_s, v_s
+        else:
+            k_all = torch.cat([prev[0], k_s], dim=3)
+            v_all = torch.cat([prev[1], v_s], dim=3)
+        self_kv[li] = (k_all, v_all)
+
+        t_cur = k_all.size(3)
+        sa_out = F.scaled_dot_product_attention(
+            q_s,
+            k_all.reshape(bsz * beam_size, n_heads, t_cur, head_dim),
+            v_all.reshape(bsz * beam_size, n_heads, t_cur, head_dim),
+        )
+        x = x + sa.out_proj(sa_out.transpose(1, 2).reshape(bsz, beam_size, d_model))
+
+        ca = layer.multihead_attn
+        h2 = layer.norm2(x)
+        w_q = ca.in_proj_weight[:d_model]
+        b_q = ca.in_proj_bias[:d_model] if ca.in_proj_bias is not None else None
+        # Keep K/V unexpanded at (B, H, S, Dh) by treating beam_size as query length.
+        q_c = F.linear(h2, w_q, b_q).view(bsz, beam_size, n_heads, head_dim).transpose(1, 2)
+        k_enc, v_enc = cross_kv[li]
+        ca_out = F.scaled_dot_product_attention(q_c, k_enc, v_enc, attn_mask=mem_keep_mask)
+        x = x + ca.out_proj(ca_out.transpose(1, 2).reshape(bsz, beam_size, d_model))
+
+        h3 = layer.norm3(x)
+        x = x + layer.linear2(layer.activation(layer.linear1(h3)))
+
+    if model.decoder.norm is not None:
+        x = model.decoder.norm(x)
+    return model.lm_head(x)
+
+
 @torch.no_grad()
 def beam_decode_batch(
     model: CharMetaEncDec,
@@ -203,7 +283,7 @@ def beam_decode_batch(
     beam_size: int = 8,
     max_new_tokens: int = 28,
 ) -> list[list[tuple[str, float]]]:
-    """Run exact batched beam search returning raw decoded strings and sequence log-probabilities."""
+    """Run exact KV-cached batched beam search returning decoded strings and log-probabilities."""
     model.eval()
     bsz = len(src_batch)
     max_s = max(len(s) for s in src_batch)
@@ -211,27 +291,24 @@ def beam_decode_batch(
     for i, s in enumerate(src_batch):
         src[i, : len(s)] = torch.tensor(s, dtype=torch.long, device=device)
     src_pad = src.eq(VOCAB.pad_id)
+    mem_keep_mask = (~src_pad)[:, None, None, :]
 
     with torch.amp.autocast("cuda", enabled=device.type == "cuda", dtype=amp_dtype):
         memory = model.encode(src, src_pad)
-
-    # Expand encoder memory across beams: (bsz * beam, S, D).
-    mem_exp = memory.unsqueeze(1).expand(bsz, beam_size, memory.size(1), memory.size(2)).reshape(
-        bsz * beam_size, memory.size(1), memory.size(2)
-    )
-    pad_exp = src_pad.unsqueeze(1).expand(bsz, beam_size, src_pad.size(1)).reshape(bsz * beam_size, src_pad.size(1))
+        cross_kv = _precompute_cross_kv(model, memory)
 
     seqs = torch.full((bsz, beam_size, 1), VOCAB.bos_id, dtype=torch.long, device=device)
+    cur_tok = seqs[:, :, 0]
     scores = torch.full((bsz, beam_size), -1e9, dtype=torch.float32, device=device)
     scores[:, 0] = 0.0
     finished = torch.zeros((bsz, beam_size), dtype=torch.bool, device=device)
+    self_kv: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * len(model.decoder.layers)
     vocab_size = VOCAB.vocab_size
 
-    for _ in range(max_new_tokens):
-        flat_seqs = seqs.reshape(bsz * beam_size, seqs.size(2))
+    for step_pos in range(max_new_tokens):
         with torch.amp.autocast("cuda", enabled=device.type == "cuda", dtype=amp_dtype):
-            logits = model.decode(flat_seqs, mem_exp, pad_exp)[:, -1, :]
-        log_probs = F.log_softmax(logits.float(), dim=-1).view(bsz, beam_size, vocab_size)
+            logits = _decode_step_cached(model, cur_tok, step_pos, cross_kv, mem_keep_mask, self_kv)
+        log_probs = F.log_softmax(logits.float(), dim=-1)
 
         # Freeze finished beams so they only emit PAD with zero added penalty.
         if finished.any():
@@ -249,6 +326,17 @@ def beam_decode_batch(
         seqs = torch.cat([seqs.gather(1, gather_idx), tok_idx.unsqueeze(-1)], dim=-1)
         scores = top_scores
         finished = finished.gather(1, beam_idx) | tok_idx.eq(VOCAB.eos_id)
+
+        # Reorder cached self-attention KV states to match the selected beams.
+        for li, kv in enumerate(self_kv):
+            assert kv is not None
+            k_all, v_all = kv
+            b_gather = beam_idx[:, :, None, None, None].expand(
+                bsz, beam_size, k_all.size(2), k_all.size(3), k_all.size(4)
+            )
+            self_kv[li] = (k_all.gather(1, b_gather), v_all.gather(1, b_gather))
+
+        cur_tok = tok_idx
         if finished.all():
             break
 
@@ -324,11 +412,20 @@ def predict_dataframe(
     max_src_len: int = 2048,
     top_k: int = 8,
 ) -> pd.DataFrame:
-    """Decode top-K deduplicated candidates with optional Support-Order Permutation TTA."""
+    """Decode top-K deduplicated candidates with KV-cached beam search, 2-GPU parallelism, and TTA."""
     max_new = 26 if mode == "last_word" else 96
     per_row_raw: list[list[tuple[str, float]]] = [[] for _ in range(len(query_df))]
 
+    n_gpus = torch.cuda.device_count() if device.type == "cuda" else 0
+    gpu_models: list[tuple[torch.device, CharMetaEncDec]] = []
+    if n_gpus > 1:
+        gpu_models.append((torch.device("cuda:0"), model))
+        for g in range(1, n_gpus):
+            dev_g = torch.device(f"cuda:{g}")
+            gpu_models.append((dev_g, copy.deepcopy(model).to(dev_g).eval()))
+
     rows = list(query_df.itertuples(index=False))
+    shift = -math.log(tta_perms)
     for p_idx in range(tta_perms):
         src_list = []
         for r in rows:
@@ -336,20 +433,41 @@ def predict_dataframe(
             src_list.append(VOCAB.encode_episode_src(sup, str(r.input), mode=mode, max_len=max_src_len))
         # Sort by source length so T (~750) and TR (~1,400) queries do not pad each other during beam search.
         order = sorted(range(len(src_list)), key=lambda i: len(src_list[i]))
-        shift = -math.log(tta_perms)
-        batch_starts = range(0, len(order), batch_size)
-        for start in tqdm(batch_starts, desc=f"Decode p={p_idx+1}/{tta_perms}", leave=False):
-            chunk_idx = order[start : start + batch_size]
-            batch_out = beam_decode_batch(
-                model=model,
-                src_batch=[src_list[i] for i in chunk_idx],
-                device=device,
-                amp_dtype=amp_dtype,
-                beam_size=beam_size,
-                max_new_tokens=max_new,
-            )
-            for orig_i, cands in zip(chunk_idx, batch_out):
-                per_row_raw[orig_i].extend([(c, lp + shift) for c, lp in cands])
+        chunks = [order[start : start + batch_size] for start in range(0, len(order), batch_size)]
+
+        if len(gpu_models) > 1:
+            def _worker(g_idx: int) -> list[tuple[list[int], list[list[tuple[str, float]]]]]:
+                dev_g, mod_g = gpu_models[g_idx]
+                local_out = []
+                for chunk_idx in chunks[g_idx :: len(gpu_models)]:
+                    out = beam_decode_batch(
+                        model=mod_g,
+                        src_batch=[src_list[i] for i in chunk_idx],
+                        device=dev_g,
+                        amp_dtype=amp_dtype,
+                        beam_size=beam_size,
+                        max_new_tokens=max_new,
+                    )
+                    local_out.append((chunk_idx, out))
+                return local_out
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(gpu_models)) as ex:
+                for worker_res in ex.map(_worker, range(len(gpu_models))):
+                    for chunk_idx, batch_out in worker_res:
+                        for orig_i, cands in zip(chunk_idx, batch_out):
+                            per_row_raw[orig_i].extend([(c, lp + shift) for c, lp in cands])
+        else:
+            for chunk_idx in tqdm(chunks, desc=f"Decode p={p_idx+1}/{tta_perms}", leave=False):
+                batch_out = beam_decode_batch(
+                    model=model,
+                    src_batch=[src_list[i] for i in chunk_idx],
+                    device=device,
+                    amp_dtype=amp_dtype,
+                    beam_size=beam_size,
+                    max_new_tokens=max_new,
+                )
+                for orig_i, cands in zip(chunk_idx, batch_out):
+                    per_row_raw[orig_i].extend([(c, lp + shift) for c, lp in cands])
 
     records = []
     for idx, r in enumerate(rows):
