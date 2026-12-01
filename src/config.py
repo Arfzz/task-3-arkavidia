@@ -81,9 +81,15 @@ class CharVocab:
         ids: list[int] = [mode_tok]
         for s_in, s_out in supports:
             ids.append(self.sup_id)
-            ids.extend(self.encode_text(s_in))
-            ids.append(self.io_id)
-            ids.extend(self.encode_text(s_out))
+            in_words = s_in.split()
+            out_words = s_out.split()
+            # Align each input word adjacent to its cipher output since spaces never change.
+            for w_idx, (iw, ow) in enumerate(zip(in_words, out_words)):
+                if w_idx > 0:
+                    ids.append(self.space_id)
+                ids.extend(self.encode_text(iw))
+                ids.append(self.io_id)
+                ids.extend(self.encode_text(ow))
         query_tail = [self.qry_id] + self.encode_text(query_input) + [self.eos_id]
         # Keep the query suffix intact if an unusually long episode approaches max_len.
         if len(ids) + len(query_tail) > max_len:

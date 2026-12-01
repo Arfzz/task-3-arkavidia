@@ -104,7 +104,19 @@ class CharMetaEncDec(nn.Module):
         )
         self.decoder = nn.TransformerDecoder(dec_layer, num_layers=dec_layers, norm=nn.LayerNorm(d_model))
         self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
-        self.lm_head.weight = self.embed.weight
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        # Proper std=0.02 init avoids step-0 logit explosion (previously +/-518) and keeps pos_enc scale balanced.
+        nn.init.normal_(self.embed.weight, mean=0.0, std=0.02)
+        with torch.no_grad():
+            self.embed.weight[VOCAB.pad_id].zero_()
+        nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.02)
+        for mod in self.modules():
+            if isinstance(mod, nn.Linear) and mod is not self.lm_head:
+                nn.init.normal_(mod.weight, mean=0.0, std=0.02)
+                if mod.bias is not None:
+                    nn.init.zeros_(mod.bias)
 
     def encode(self, src_ids: torch.Tensor, src_key_padding_mask: torch.Tensor) -> torch.Tensor:
         x = self.drop(self.pos_enc(self.embed(src_ids) * math.sqrt(self.d_model)))
