@@ -593,6 +593,7 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=16, help="Micro-batch size per GPU.")
     parser.add_argument("--grad-accum", type=int, default=1)
     parser.add_argument("--lr", type=float, default=1.5e-3)
+    parser.add_argument("--min-lr-ratio", type=float, default=0.05)
     parser.add_argument("--weight-decay", type=float, default=0.05)
     parser.add_argument("--warmup-steps", type=int, default=300)
     parser.add_argument("--beam-size", type=int, default=8)
@@ -717,11 +718,13 @@ def main() -> None:
         total_steps = max(1, (len(loader) // args.grad_accum) * args.epochs)
         warmup = min(args.warmup_steps, max(50, int(0.05 * total_steps)))
 
+        min_r = float(args.min_lr_ratio)
+
         def lr_fn(step: int) -> float:
             if step < warmup:
                 return float(step + 1) / float(warmup)
             prog = (step - warmup) / max(1, total_steps - warmup)
-            return 0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * min(prog, 1.0)))
+            return min_r + (1.0 - min_r) * 0.5 * (1.0 + math.cos(math.pi * min(prog, 1.0)))
 
         scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_fn)
         scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)

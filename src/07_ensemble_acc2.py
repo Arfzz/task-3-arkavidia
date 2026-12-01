@@ -235,7 +235,7 @@ def fit_ensemble_params(
     init = np.zeros(2 * m + 2, dtype=np.float64)
     init[2 * m] = math.log(4.0)
     init[2 * m + 1] = math.log(0.5)
-    res = minimize(objective, init, method="Nelder-Mead", options={"maxiter": 400})
+    res = minimize(objective, init, method="Nelder-Mead", options={"maxiter": 1500})
     th = res.x
     w = np.exp(np.clip(th[:m], -5.0, 5.0))
     w = w / w.sum()
