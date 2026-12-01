@@ -39,9 +39,10 @@
 | `exp00` | 2026-11-30 | Forensic EDA + Splits | Canonical 5-fold `task_id` splits + invariant audit (`30,600` train / `1,000` test) | - | - | - | - | - | `DONE` | `cache/splits/` |
 | `exp01` | 2026-11-30 | `symbolic_base` | CPU invariant + char-alignment baseline (`identity_acc2 = 0.0000`) | `0.0952` / **`0.1396`** / `0.2086` | **`0.1406`** | **`0.1397`** | `0.1293` / `0.1410` | - | `DONE` | `cache/preds/exp01_symbolic_base/` |
 | `exp01b` | 2026-11-30 | `symbolic_rerank` | Nested OOF temperature + symbolic invariant penalty (`07_ensemble_acc2.py`) | `0.0936` / **`0.1406`** / `0.2080` | **`0.1406`** | **`0.1406`** | `0.1327` / `0.1421` | - | `DONE` | `cache/preds/exp01_symbolic_reranked/` |
-| `exp02` | TBD | `encdec_last` | 8E/6D char Transformer, dynamic `K=5..12`, direct last-word, `beam=8` | - | - | - | - | - | `PENDING` | `cache/preds/exp02_encdec_last_f0/` |
-| `exp03` | TBD | `encdec_cot` | 8E/6D char Transformer, full-sentence CoT state tracking, `beam=12` | - | - | - | - | - | `PENDING` | `cache/preds/exp03_encdec_cot_f0/` |
-| `exp04` | TBD | `decoder_rope` | 12L packed causal RoPE/SwiGLU/GQA dense multi-sentence loss | - | - | - | - | - | `PENDING` | `cache/preds/exp04_decoder_rope_f0/` |
+| `exp02` | 2026-12-01 | `encdec_last` (v1) | Old unaligned + default `nn.Embedding` init (`init_loss=443.96`, timed out Ep16) | - / **`0.0021`** / - | - | **`0.0021`** | - | - | `FAILED (FIXED)` | `task3-exp02-encdec-last-f0` |
+| `exp04` | 2026-12-01 | `decoder_rope` (v2) | Fixed `std=0.02` init, word-aligned `w<IO>o` (stopped Ep2 due to deadline; Ep1 loss `2.9491`) | `0.0000` / **`0.0000`** / - | `0.0000` | **`0.0000`** | - | - | `CANCELLED` | `task3-exp04-causal-rope-f0` |
+| `exp08` | 2026-12-01 | `symbolic_v2` (CPU) | 14-core CPU wrapper + integer 0/1/2 length solver + Viterbi EM + state-conditioned mixture (`40.5s`) | `0.2424` / **`0.3158`** / `0.4128` | **`0.3322`** | **`0.3174`** | `0.3320` / `0.3153` | - | `DONE` | `cache/preds/exp08_symbolic_v2/` |
+| `exp08b` | 2026-12-01 | `symbolic_ens` (CPU) | Nested OOF ensemble (`exp08_symbolic_v2` + `exp01_symbolic_base` + symbolic reranking) | `0.2422` / **`0.3176`** / `0.4124` | **`0.3333`** | **`0.3191`** | `0.3333` / `0.3173` | - | `DONE` | `submissions/sub_exp08_symbolic_ens.csv` |
 | `exp05` | TBD | `byt5_small` | Pretrained `google/byt5-small` meta-fine-tuned for OOD generalization | - | - | - | - | - | `PENDING` | `cache/preds/exp05_byt5_small_f0/` |
 | `exp06` | TBD | `ttt_adapt` | Leave-One-Out TTT + 4x/8x Support-Permutation TTA | - | - | - | - | - | `PENDING` | `cache/preds/exp06_ttt_f0/` |
 | `exp07` | TBD | `acc2_ensemble` | Union pool + exact teacher-forced rescoring + symbolic reranker | - | - | - | - | - | `PENDING` | `submissions/sub_exp07_ensemble.csv` |
@@ -52,7 +53,8 @@
 
 | Sub # | Timestamp | Exp ID | File | LB-Proxy `Acc@2` | Public LB `Acc@2` | Distinct Top-2 Rate (`pred_1 != pred_2`) | Verifier Pass? | Selected? |
 | :---: | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| 0 | 2026-11-30 | `exp01_symbolic_reranked` | `submissions/sub_exp01_symbolic_reranked.csv` | `0.1406` | - | `100.00%` (`4700/4700`) | `PASS` | No (CPU smoke anchor) |
+| 0 | 2026-12-01 | `exp01_symbolic_reranked` | `submissions/sub_exp01_symbolic_reranked.csv` | `0.1406` | - | `100.00%` (`4700/4700`) | `PASS` | Backup |
+| 1 | 2026-12-01 | `exp08_symbolic_ens` | `submissions/sub_exp08_symbolic_ens.csv` | **`0.3191`** | - | `100.00%` (`4700/4700`) | `PASS` | Current Best |
 
 ---
 
