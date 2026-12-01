@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import random
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -143,6 +144,7 @@ class DynamicCipherDataset(Dataset):
         mode: str = "last_word",
         samples_per_epoch: int = 120000,
         max_src_len: int = 2048,
+        batch_size: int = 32,
         seed: int = SEED,
     ) -> None:
         self.task_ids = task_ids
@@ -150,6 +152,7 @@ class DynamicCipherDataset(Dataset):
         self.mode = mode
         self.samples_per_epoch = samples_per_epoch
         self.max_src_len = max_src_len
+        self.batch_size = max(1, batch_size)
         self.base_seed = seed
         self.epoch = 0
 
@@ -160,9 +163,18 @@ class DynamicCipherDataset(Dataset):
         return self.samples_per_epoch
 
     def __getitem__(self, idx: int) -> tuple[list[int], list[int]]:
+        # Group K=6 and K=10..12 regimes by batch index to avoid padding short T episodes to TR lengths.
+        batch_idx = idx // self.batch_size
+        batch_rng = random.Random(self.base_seed + self.epoch * 97_777 + batch_idx)
+        t_prob = 1.0 if batch_rng.random() < 0.72 else 0.0
         rng = random.Random(self.base_seed + self.epoch * 1_000_003 + idx)
         tid = self.task_ids[idx % len(self.task_ids)] if idx < len(self.task_ids) else rng.choice(self.task_ids)
-        supports, q_in, tgt = sample_training_episode(self.train_tasks[tid], rng=rng, mode=self.mode)
+        supports, q_in, tgt = sample_training_episode(
+            self.train_tasks[tid],
+            rng=rng,
+            mode=self.mode,
+            t_regime_prob=t_prob,
+        )
         src_ids = VOCAB.encode_episode_src(supports, q_in, mode=self.mode, max_len=self.max_src_len)
         tgt_ids = VOCAB.encode_target(tgt)
         return src_ids, tgt_ids
@@ -322,20 +334,22 @@ def predict_dataframe(
         for r in rows:
             sup = permute_supports_deterministic(support_lookup[str(r.task_id)], str(r.task_id), p_idx)
             src_list.append(VOCAB.encode_episode_src(sup, str(r.input), mode=mode, max_len=max_src_len))
-        batch_starts = range(0, len(src_list), batch_size)
+        # Sort by source length so T (~750) and TR (~1,400) queries do not pad each other during beam search.
+        order = sorted(range(len(src_list)), key=lambda i: len(src_list[i]))
+        shift = -math.log(tta_perms)
+        batch_starts = range(0, len(order), batch_size)
         for start in tqdm(batch_starts, desc=f"Decode p={p_idx+1}/{tta_perms}", leave=False):
+            chunk_idx = order[start : start + batch_size]
             batch_out = beam_decode_batch(
                 model=model,
-                src_batch=src_list[start : start + batch_size],
+                src_batch=[src_list[i] for i in chunk_idx],
                 device=device,
                 amp_dtype=amp_dtype,
                 beam_size=beam_size,
                 max_new_tokens=max_new,
             )
-            for offset, cands in enumerate(batch_out):
-                # Convert per-permutation beam log_prob into mixture component log(P / tta_perms).
-                shift = -math.log(tta_perms)
-                per_row_raw[start + offset].extend([(c, lp + shift) for c, lp in cands])
+            for orig_i, cands in zip(chunk_idx, batch_out):
+                per_row_raw[orig_i].extend([(c, lp + shift) for c, lp in cands])
 
     records = []
     for idx, r in enumerate(rows):
@@ -380,6 +394,9 @@ def main() -> None:
     parser.add_argument("--eval-every", type=int, default=1)
     parser.add_argument("--eval-max-queries", type=int, default=1500, help="Fast mid-epoch val cap (0 = full).")
     parser.add_argument("--resume", action="store_true", help="Resume from checkpoints/<exp_id>/last.pt if present.")
+    parser.add_argument("--eval-only", action="store_true", help="Skip training and run TTA OOF + test decoding from --ckpt.")
+    parser.add_argument("--ckpt", type=Path, default=None, help="Checkpoint path for --eval-only or --resume.")
+    parser.add_argument("--max-hours", type=float, default=10.5, help="Stop training loop cleanly before platform timeout.")
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--seed", type=int, default=SEED)
     args = parser.parse_args()
@@ -423,6 +440,7 @@ def main() -> None:
         mode=args.mode,
         samples_per_epoch=args.samples_per_epoch,
         max_src_len=args.max_src_len,
+        batch_size=args.batch_size,
         seed=args.seed,
     )
     loader = DataLoader(
@@ -433,6 +451,30 @@ def main() -> None:
         pin_memory=(device.type == "cuda"),
         collate_fn=collate_encdec,
     )
+
+    ckpt_dir = CHECKPOINTS_DIR / args.exp_id
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    best_ckpt = args.ckpt if (args.eval_only and args.ckpt is not None) else (ckpt_dir / "best.pt")
+    last_ckpt = args.ckpt if (args.resume and args.ckpt is not None) else (ckpt_dir / "last.pt")
+
+    if args.eval_only:
+        if not best_ckpt.exists():
+            raise FileNotFoundError(f"Checkpoint not found for --eval-only: {best_ckpt}")
+        init_ckpt = torch.load(best_ckpt, map_location=device, weights_only=False)
+        cfg = init_ckpt["config"]
+        args.mode = str(cfg["mode"])
+        args.d_model = int(cfg["d_model"])
+        args.n_heads = int(cfg["n_heads"])
+        args.enc_layers = int(cfg["enc_layers"])
+        args.dec_layers = int(cfg["dec_layers"])
+        args.d_ff = int(cfg["d_ff"])
+        args.dropout = 0.0
+        args.max_src_len = int(cfg["max_src_len"])
+        print(
+            f"[{args.exp_id}] --eval-only loaded {best_ckpt} | "
+            f"saved_epoch={init_ckpt.get('epoch')} | saved_best_lb_proxy={init_ckpt.get('best_lb_proxy_acc2', -1.0):.4f}",
+            flush=True,
+        )
 
     model = CharMetaEncDec(
         d_model=args.d_model,
@@ -446,140 +488,142 @@ def main() -> None:
     n_gpus = torch.cuda.device_count() if device.type == "cuda" else 0
     train_model: nn.Module = nn.DataParallel(model) if n_gpus > 1 else model
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"[{args.exp_id}] CharMetaEncDec ({args.mode}) params={n_params:,} device={device} gpus={n_gpus} amp={amp_dtype}")
+    print(f"[{args.exp_id}] CharMetaEncDec ({args.mode}) params={n_params:,} device={device} gpus={n_gpus} amp={amp_dtype}", flush=True)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.98), weight_decay=args.weight_decay)
-    total_opt_steps = max(1, (len(loader) // args.grad_accum) * args.epochs)
-    warmup_steps = max(100, int(0.03 * total_opt_steps))
-
-    def lr_lambda(step: int) -> float:
-        if step < warmup_steps:
-            return float(step + 1) / float(warmup_steps)
-        prog = (step - warmup_steps) / max(1, total_opt_steps - warmup_steps)
-        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(prog, 1.0)))
-
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
-    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
-
-    ckpt_dir = CHECKPOINTS_DIR / args.exp_id
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-    best_acc2 = -1.0
-    best_ckpt = ckpt_dir / "best.pt"
-    last_ckpt = ckpt_dir / "last.pt"
     val_truth_df = pd.concat([val_t_dev, val_tr_df], ignore_index=True)
 
-    # Stratified mid-epoch validation subset keeps each epoch check fast on T4 GPUs.
-    if args.eval_max_queries > 0 and args.eval_max_queries < len(val_truth_df):
-        n_t_mid = int(round(args.eval_max_queries * 0.85))
-        n_tr_mid = max(1, args.eval_max_queries - n_t_mid)
-        mid_val_df = pd.concat(
-            [val_t_dev.iloc[: min(n_t_mid, len(val_t_dev))], val_tr_df.iloc[: min(n_tr_mid, len(val_tr_df))]],
-            ignore_index=True,
-        )
-    else:
-        mid_val_df = val_truth_df
+    if not args.eval_only:
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.98), weight_decay=args.weight_decay)
+        total_opt_steps = max(1, (len(loader) // args.grad_accum) * args.epochs)
+        warmup_steps = max(100, int(0.03 * total_opt_steps))
 
-    start_epoch = 1
-    opt_step = 0
-    if args.resume and last_ckpt.exists():
-        state = torch.load(last_ckpt, map_location=device, weights_only=False)
-        model.load_state_dict(state["model_state_dict"])
-        optimizer.load_state_dict(state["optimizer_state_dict"])
-        scheduler.load_state_dict(state["scheduler_state_dict"])
-        best_acc2 = float(state.get("best_lb_proxy_acc2", -1.0))
-        start_epoch = int(state["epoch"]) + 1
-        print(f"[{args.exp_id}] Resumed from {last_ckpt} at epoch {start_epoch} (best_acc2={best_acc2:.4f})")
+        def lr_lambda(step: int) -> float:
+            if step < warmup_steps:
+                return float(step + 1) / float(warmup_steps)
+            prog = (step - warmup_steps) / max(1, total_opt_steps - warmup_steps)
+            return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(prog, 1.0)))
 
-    model_cfg = {
-        "mode": args.mode,
-        "d_model": args.d_model,
-        "n_heads": args.n_heads,
-        "enc_layers": args.enc_layers,
-        "dec_layers": args.dec_layers,
-        "d_ff": args.d_ff,
-        "dropout": args.dropout,
-        "max_src_len": args.max_src_len,
-    }
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+        scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
-    for epoch in range(start_epoch, args.epochs + 1):
-        ds.set_epoch(epoch)
-        train_model.train()
-        optimizer.zero_grad(set_to_none=True)
-        running_loss = 0.0
-        n_batches = 0
-
-        pbar = tqdm(loader, desc=f"Epoch {epoch}/{args.epochs}", leave=False)
-        for step_idx, (src, tgt_in, tgt_out) in enumerate(pbar, start=1):
-            src = src.to(device, non_blocking=True)
-            tgt_in = tgt_in.to(device, non_blocking=True)
-            tgt_out = tgt_out.to(device, non_blocking=True)
-
-            with torch.amp.autocast("cuda", enabled=device.type == "cuda", dtype=amp_dtype):
-                logits = train_model(src, tgt_in)
-                loss = F.cross_entropy(
-                    logits.reshape(-1, VOCAB.vocab_size),
-                    tgt_out.reshape(-1),
-                    ignore_index=VOCAB.pad_id,
-                )
-                loss_scaled = loss / args.grad_accum
-
-            scaler.scale(loss_scaled).backward()
-            running_loss += float(loss.item())
-            n_batches += 1
-
-            if step_idx % args.grad_accum == 0 or step_idx == len(loader):
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                scaler.step(optimizer)
-                scaler.update()
-                optimizer.zero_grad(set_to_none=True)
-                scheduler.step()
-                opt_step += 1
-                pbar.set_postfix(loss=f"{running_loss / n_batches:.4f}", lr=f"{scheduler.get_last_lr()[0]:.2e}")
-
-        if epoch % args.eval_every == 0 or epoch == args.epochs:
-            val_cands = predict_dataframe(
-                model=model,
-                query_df=mid_val_df,
-                support_lookup=val_support_lookup,
-                mode=args.mode,
-                device=device,
-                amp_dtype=amp_dtype,
-                beam_size=args.beam_size,
-                tta_perms=1,
-                batch_size=max(16, args.batch_size),
-                max_src_len=args.max_src_len,
+        best_acc2 = -1.0
+        # Stratified mid-epoch validation subset keeps each epoch check fast on T4 GPUs.
+        if args.eval_max_queries > 0 and args.eval_max_queries < len(val_truth_df):
+            n_t_mid = int(round(args.eval_max_queries * 0.85))
+            n_tr_mid = max(1, args.eval_max_queries - n_t_mid)
+            mid_val_df = pd.concat(
+                [val_t_dev.iloc[: min(n_t_mid, len(val_t_dev))], val_tr_df.iloc[: min(n_tr_mid, len(val_tr_df))]],
+                ignore_index=True,
             )
-            metrics = evaluate_candidates(val_cands, mid_val_df)
-            score = metrics.get("lb_proxy_acc2", metrics["acc2"])
-            print(
-                f"Epoch {epoch:02d} | train_loss={running_loss/max(n_batches,1):.4f} | "
-                f"T_acc1={metrics.get('t_acc1',0):.4f} T_acc2={metrics.get('t_acc2',0):.4f} "
-                f"TR_acc2={metrics.get('tr_acc2',0):.4f} LB_proxy={score:.4f}",
-                flush=True,
-            )
-            if score > best_acc2:
-                best_acc2 = score
-                torch.save(
-                    {
-                        "model_state_dict": model.state_dict(),
-                        "config": model_cfg,
-                        "epoch": epoch,
-                        "best_lb_proxy_acc2": best_acc2,
-                    },
-                    best_ckpt,
+        else:
+            mid_val_df = val_truth_df
+
+        start_epoch = 1
+        opt_step = 0
+        if args.resume and last_ckpt.exists():
+            state = torch.load(last_ckpt, map_location=device, weights_only=False)
+            model.load_state_dict(state["model_state_dict"])
+            optimizer.load_state_dict(state["optimizer_state_dict"])
+            scheduler.load_state_dict(state["scheduler_state_dict"])
+            best_acc2 = float(state.get("best_lb_proxy_acc2", -1.0))
+            start_epoch = int(state["epoch"]) + 1
+            print(f"[{args.exp_id}] Resumed from {last_ckpt} at epoch {start_epoch} (best_acc2={best_acc2:.4f})", flush=True)
+
+        model_cfg = {
+            "mode": args.mode,
+            "d_model": args.d_model,
+            "n_heads": args.n_heads,
+            "enc_layers": args.enc_layers,
+            "dec_layers": args.dec_layers,
+            "d_ff": args.d_ff,
+            "dropout": args.dropout,
+            "max_src_len": args.max_src_len,
+        }
+
+        t_start = time.time()
+        for epoch in range(start_epoch, args.epochs + 1):
+            elapsed_h = (time.time() - t_start) / 3600.0
+            if elapsed_h >= args.max_hours and best_ckpt.exists():
+                print(f"[{args.exp_id}] Reached --max-hours={args.max_hours:.1f}h; proceeding to final TTA eval.", flush=True)
+                break
+            ds.set_epoch(epoch)
+            train_model.train()
+            optimizer.zero_grad(set_to_none=True)
+            running_loss = 0.0
+            n_batches = 0
+
+            pbar = tqdm(loader, desc=f"Epoch {epoch}/{args.epochs}", leave=False)
+            for step_idx, (src, tgt_in, tgt_out) in enumerate(pbar, start=1):
+                src = src.to(device, non_blocking=True)
+                tgt_in = tgt_in.to(device, non_blocking=True)
+                tgt_out = tgt_out.to(device, non_blocking=True)
+
+                with torch.amp.autocast("cuda", enabled=device.type == "cuda", dtype=amp_dtype):
+                    logits = train_model(src, tgt_in)
+                    loss = F.cross_entropy(
+                        logits.reshape(-1, VOCAB.vocab_size),
+                        tgt_out.reshape(-1),
+                        ignore_index=VOCAB.pad_id,
+                    )
+                    loss_scaled = loss / args.grad_accum
+
+                scaler.scale(loss_scaled).backward()
+                running_loss += float(loss.item())
+                n_batches += 1
+
+                if step_idx % args.grad_accum == 0 or step_idx == len(loader):
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    scaler.step(optimizer)
+                    scaler.update()
+                    optimizer.zero_grad(set_to_none=True)
+                    scheduler.step()
+                    opt_step += 1
+                    pbar.set_postfix(loss=f"{running_loss / n_batches:.4f}", lr=f"{scheduler.get_last_lr()[0]:.2e}")
+
+            if epoch % args.eval_every == 0 or epoch == args.epochs:
+                val_cands = predict_dataframe(
+                    model=model,
+                    query_df=mid_val_df,
+                    support_lookup=val_support_lookup,
+                    mode=args.mode,
+                    device=device,
+                    amp_dtype=amp_dtype,
+                    beam_size=args.beam_size,
+                    tta_perms=1,
+                    batch_size=max(16, args.batch_size),
+                    max_src_len=args.max_src_len,
                 )
-        torch.save(
-            {
-                "model_state_dict": model.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "scheduler_state_dict": scheduler.state_dict(),
-                "config": model_cfg,
-                "epoch": epoch,
-                "best_lb_proxy_acc2": best_acc2,
-            },
-            last_ckpt,
-        )
+                metrics = evaluate_candidates(val_cands, mid_val_df)
+                score = metrics.get("lb_proxy_acc2", metrics["acc2"])
+                print(
+                    f"Epoch {epoch:02d} | train_loss={running_loss/max(n_batches,1):.4f} | "
+                    f"T_acc1={metrics.get('t_acc1',0):.4f} T_acc2={metrics.get('t_acc2',0):.4f} "
+                    f"TR_acc2={metrics.get('tr_acc2',0):.4f} LB_proxy={score:.4f}",
+                    flush=True,
+                )
+                if score > best_acc2:
+                    best_acc2 = score
+                    torch.save(
+                        {
+                            "model_state_dict": model.state_dict(),
+                            "config": model_cfg,
+                            "epoch": epoch,
+                            "best_lb_proxy_acc2": best_acc2,
+                        },
+                        best_ckpt,
+                    )
+            torch.save(
+                {
+                    "model_state_dict": model.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "scheduler_state_dict": scheduler.state_dict(),
+                    "config": model_cfg,
+                    "epoch": epoch,
+                    "best_lb_proxy_acc2": best_acc2,
+                },
+                last_ckpt,
+            )
 
     # Load best checkpoint and run Support-Permutation TTA inference on OOF + all 4,700 test queries.
     ckpt = torch.load(best_ckpt, map_location=device, weights_only=False)
